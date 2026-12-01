@@ -150,7 +150,7 @@ export const adapters: Adapter[] = [
       route: 'arXiv records via DataCite',
       url: 'https://api.datacite.org/dois?' + new URLSearchParams({
         query: 'prefix:10.48550 AND titles.title:(' + query.split(' ').map((word) => '"' + word + '"').join(' OR ') + ')',
-        'page[size]': String(PAGE),
+        'page[size]': String(PAGE), sort: 'relevance',
       }),
       parse: parseArxivRecords,
       timeout: 8_000,

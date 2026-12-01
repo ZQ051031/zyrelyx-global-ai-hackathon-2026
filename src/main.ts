@@ -1,5 +1,5 @@
 import './style.css';
-import type { Activity, Briefing, ModelSettings } from './model';
+import type { Activity, Briefing, ModelSettings, Provider } from './model';
 import { describeReceipt } from './providers';
 import type { WorkerInput, WorkerOutput } from './worker';
 
@@ -46,12 +46,18 @@ function escapeMd(text: string) {
   return text.replace(/[\\`*_<>\[\]()#]/g, '\\$&').replace(/[\r\n]+/g, ' ');
 }
 
+function citationCoverage(brief: Briefing, provider: Provider) {
+  const kept = brief.citations.filter((citation) => citation.providers.includes(provider));
+  const abstracts = kept.filter((citation) => citation.abstract && (citation.abstractProvider ?? citation.providers[0]) === provider);
+  return `${kept.length} in ledger · ${abstracts.length} ledger ${abstracts.length === 1 ? 'abstract' : 'abstracts'}`;
+}
+
 function download(brief: Briefing) {
   const lines = [
     '# PaperTrail evidence briefing', '', escapeMd(brief.question), '',
     `Mode: ${brief.mode} · Abstract-level evidence`, '',
     '## Provider coverage', ...brief.providers.flatMap((item) => [
-      `- ${item.provider}: ${item.status} (${item.retrieved} candidates, ${item.elapsedMs} ms wall time)`,
+      `- ${item.provider}: ${item.status} · ${item.retrieved} candidates · ${citationCoverage(brief, item.provider)} · ${item.elapsedMs} ms wall time`,
       ...item.requests.map((request) => '  - ' + escapeMd(describeReceipt(request))),
     ]),
     '', '## Key findings',
@@ -84,7 +90,7 @@ function render(brief: Briefing) {
   const coverage = element('ul', undefined, 'coverage');
   coverage.setAttribute('aria-label', 'Provider coverage');
   for (const provider of brief.providers) {
-    const item = element('li', `${provider.provider}: ${provider.retrieved} · ${provider.status}`, provider.status);
+    const item = element('li', `${provider.provider}: ${provider.retrieved} candidates · ${provider.status} · ${citationCoverage(brief, provider.provider)}`, provider.status);
     item.title = `${provider.elapsedMs} ms wall time. See Live trail for individual requests.`;
     coverage.append(item);
   }

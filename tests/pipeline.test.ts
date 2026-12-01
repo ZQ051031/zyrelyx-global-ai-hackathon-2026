@@ -164,6 +164,34 @@ describe('PaperTrail orchestration', () => {
     assert.match(brief.disagreements[0], /coverage gap/);
   });
 
+  it('uses arXiv DOI seeds and abstracts while OpenAlex is rate limited', async () => {
+    const arxivDoi = '10.48550/arxiv.2501.00001';
+    const request: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'api.openalex.org') {
+        return new Response('', { status: 429, headers: { 'Retry-After': '60' } });
+      }
+      if (url.hostname === 'api.datacite.org') {
+        assert.equal(url.searchParams.get('sort'), 'relevance');
+        return Response.json({ data: [{ attributes: {
+          doi: arxivDoi, titles: [{ title }],
+          descriptions: [{ descriptionType: 'Abstract', description: finding }],
+        } }] });
+      }
+      if (url.pathname.endsWith('/search')) return Response.json({ data: [] });
+      assert.equal(url.pathname, '/graph/v1/paper/DOI:' + arxivDoi);
+      return Response.json({ title, externalIds: { DOI: arxivDoi } });
+    };
+    const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
+    assert.deepEqual(brief.providers.map(({ status, retrieved }) => [status, retrieved]), [
+      ['unavailable', 0], ['available', 2], ['partial', 1],
+    ]);
+    assert.equal(brief.providers[0].requests[0].status, 429);
+    assert.deepEqual(brief.citations[0].providers, ['arXiv', 'Semantic Scholar']);
+    assert.equal(brief.citations[0].abstractProvider, 'arXiv');
+    assert.equal(brief.findings[0].verdict, 'Quoted');
+  });
+
   it('reports a timed-out request without classifying a user abort as a failure', async () => {
     const blocked: typeof fetch = async (_input, options) => new Promise((_resolve, reject) => {
       const guard = setTimeout(() => reject(new Error('abort was not dispatched')), 250);

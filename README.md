@@ -42,7 +42,7 @@ flowchart TD
 
 **Execution budget.** Searches request at most nine records per response. Responses are validated before screening. A request can retry once on rate limits, transient server errors, timeouts, or an opaque network failure. An exposed `Retry-After` longer than two seconds ends that route rather than retrying early. DOI checks are sequential, have shorter timeouts, and do not retry. Valid responses are cached in worker memory for five minutes. Cancel terminates the worker, its outstanding requests, and its cache; a new run starts fresh.
 
-**Evidence trail.** The worker sends typed events as it progresses. The UI and Markdown distinguish full, partial, empty, and unavailable provider coverage, and record each attempt's HTTP status when visible, elapsed time, and usable/discarded counts. An opaque browser failure does not expose the underlying status. No papers, or papers without usable abstracts, produce an explicit evidence gap rather than a generated answer.
+**Evidence trail.** The worker sends typed events as it progresses. The UI and Markdown distinguish full, partial, empty, and unavailable provider coverage, and record each attempt's HTTP status when visible, elapsed time, and usable/discarded counts. Coverage shows candidates before screening, how many papers from each provider made the ledger, and how many ledger abstracts came from each provider. A successful search can still yield zero citations; duplicate metadata can count for more than one provider without supplying the abstract. An opaque browser failure does not expose the underlying status. No papers, or papers without usable abstracts, produce an explicit evidence gap rather than a generated answer.
 
 ## Run locally
 
@@ -63,7 +63,7 @@ npm run test:browser
 PAPERTRAIL_LIVE=1 npm run test:browser
 ```
 
-The regular browser smoke checks use deterministic provider fixtures; the opt-in check uses the actual services and requires inspectable OpenAlex and arXiv abstract citations. To check a deployment, set `PAPERTRAIL_URL` to its full base URL ending in `/`. Set `PAPERTRAIL_ARTIFACTS_DIR` to an existing directory to save the Markdown download, browser evidence report, and screenshot. CI runs the unit suite, build, and deterministic Chromium checks.
+The regular browser smoke checks use deterministic provider fixtures and verify that the citation ledger can retain abstracts from both OpenAlex and arXiv. The opt-in live check uses actual services and requires a quoted finding, an inspectable citation, and accurate counts for all three providers. It does not require any specific provider to make the shortlist. To check a deployment, set `PAPERTRAIL_URL` to its full base URL ending in `/`. Set `PAPERTRAIL_ARTIFACTS_DIR` to an existing directory to save the Markdown download, browser evidence report, and screenshot. CI runs the unit suite, build, and deterministic Chromium checks.
 
 ## Deploy to GitHub Pages
 
@@ -74,7 +74,7 @@ The regular browser smoke checks use deterministic provider fixtures; the opt-in
 
 ## Data, privacy, and limitations
 
-- The selected scholarly services receive topic search terms. arXiv's Atom endpoint returned HTTP 200 without an `Access-Control-Allow-Origin` header for the Pages origin, so PaperTrail searches arXiv's [DataCite-registered DOIs](https://info.arxiv.org/help/doi.html) under prefix `10.48550` and links the results to arXiv. This covers registered metadata, not necessarily every Atom result. No proxy is used.
+- The selected scholarly services receive topic search terms. arXiv's Atom endpoint returned HTTP 200 without an `Access-Control-Allow-Origin` header for the Pages origin, so PaperTrail searches arXiv's [DataCite-registered DOIs](https://info.arxiv.org/help/doi.html) under prefix `10.48550` and links the results to arXiv. The app explicitly requests [relevance sorting](https://support.datacite.org/reference/get_dois) from DataCite; without it, the first page can be dominated by newer but weaker matches. This covers registered metadata, not necessarily every Atom result. No proxy is used.
 - Semantic Scholar's anonymous keyword endpoint returned HTTP 429 without CORS headers in direct probes. The browser can report only a network/CORS failure for such a response. Single-DOI requests can return readable HTTP 200 or 404 responses; lookup coverage is marked partial when records are recovered. No quota is purchased and no scholarly API key is required.
 - With no model settings the app quotes retrieved abstracts, rather than generating factual claims from model memory. If you enable the model hook, the supplied key, question, and abstract excerpts go directly to the CORS-enabled HTTPS endpoint you choose. Settings are kept in page memory only. An unusable response falls back to the extractive findings.
 - The brief is based on retrieved abstracts, not full-paper appraisal or a systematic review. The Critic checks attribution and lexical evidence, not experimental validity. Absence of a detected disagreement does not show consensus.
