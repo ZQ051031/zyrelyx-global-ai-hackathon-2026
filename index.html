@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Research briefings with real scholarly citations and inspectable evidence." />
+    <meta name="theme-color" content="#f4f2eb" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23183b32'/%3E%3Cpath d='M9 9h14M9 16h11M9 23h7' stroke='%23f7f5ed' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <title>PaperTrail | Evidence Briefing Studio</title>
+  </head>
+  <body>
+    <header class="masthead">
+      <a class="brand" href="./" aria-label="PaperTrail home"><span class="brand-icon" aria-hidden="true">≡</span> PaperTrail</a>
+      <span class="mast-label">EVIDENCE BRIEFING STUDIO</span>
+      <a class="source-link" href="https://github.com/ZQ051031/zyrelyx-global-ai-hackathon-2026" target="_blank" rel="noreferrer">Source ↗</a>
+    </header>
+    <main class="shell">
+      <section class="hero" aria-labelledby="hero-title">
+        <p class="eyebrow"><span aria-hidden="true"></span> THE RESEARCH WORKBENCH</p>
+        <h1 id="hero-title">Follow the <em>evidence.</em></h1>
+        <p>Turn a research question into a scholarly briefing. Watch five agents work, then check every finding against its source.</p>
+      </section>
+      <div class="workspace">
+        <div class="primary">
+          <section class="panel composer" aria-labelledby="composer-heading">
+            <p class="section-id">01 / QUERY</p>
+            <h2 id="composer-heading">What are you investigating?</h2>
+            <form id="query-form">
+              <label class="visually-hidden" for="question">Research question</label>
+              <textarea id="question" rows="3" maxlength="360" placeholder="Ask a question that the literature can answer…" required></textarea>
+              <div class="examples"><span>TRY:</span> <button type="button" class="example" data-question="How does retrieval augmented generation affect factual accuracy?">Retrieval &amp; factuality</button> <button type="button" class="example" data-question="How does urban tree canopy affect local heat?">Urban heat</button> <button type="button" class="example" data-question="Does spaced repetition improve long-term learning?">Spaced repetition</button></div>
+              <details class="settings">
+                <summary>Optional model settings</summary>
+                <p>No key is needed for extractive mode. If enabled, your key, question, and short public abstracts are sent to the model endpoint you specify. The key is kept in this page only.</p>
+                <label>HTTPS base URL <input id="base-url" type="url" placeholder="https://api.openai.com/v1" /></label>
+                <label>Model <input id="model-name" placeholder="Provider model ID" /></label>
+                <label>API key <input id="api-key" type="password" autocomplete="off" /></label>
+              </details>
+              <div class="actions">
+                <button type="submit" id="run">Run briefing <span aria-hidden="true">↗</span></button>
+                <button type="button" id="cancel" hidden>Cancel</button>
+                <span id="status" role="status"></span>
+              </div>
+            </form>
+          </section>
+          <section class="panel report" id="report" aria-labelledby="report-heading">
+            <p class="section-id">03 / BRIEFING</p>
+            <h2 id="report-heading">Evidence briefing</h2>
+            <div id="output"><p class="muted">Your findings, citations, and evidence checks will appear here after a run.</p></div>
+          </section>
+        </div>
+        <aside class="panel activity" aria-labelledby="activity-heading">
+          <p class="section-id">02 / AGENT ACTIVITY</p>
+          <h2 id="activity-heading">Live trail</h2>
+          <ol class="stages" aria-label="Pipeline stages">
+            <li>Planner</li><li>Searcher</li><li>Screener</li><li>Synthesizer</li><li>Critic</li>
+          </ol>
+          <p id="activity-placeholder" class="muted">Run a briefing to see the trace.</p>
+          <ol id="activity-log" role="log" aria-label="Live agent activity"></ol>
+        </aside>
+      </div>
+      <footer><span>PaperTrail</span> · Abstract-level evidence, not a systematic review.</footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
