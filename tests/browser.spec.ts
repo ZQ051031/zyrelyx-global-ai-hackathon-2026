@@ -38,6 +38,14 @@ test('build runs a no-key briefing, audits a finding, and exports it', async ({ 
   await context.route('https://api.semanticscholar.org/**', (route) => route.fulfill({
     headers: { 'access-control-allow-origin': '*' }, json: { data: [] },
   }));
+  await context.route('https://api.crossref.org/**', (route) => route.fulfill({
+    headers: { 'access-control-allow-origin': '*' },
+    json: { message: { items: [{
+      DOI: '10.5678/fixture',
+      title: ['Comparing factual errors in generated answers'],
+      abstract: '<jats:p>We report that factual errors decreased after evidence retrieval &amp; cite verification in generated answers.</jats:p>',
+    }] } },
+  }));
 
   await page.goto('./');
   await page.getByRole('button', { name: 'Retrieval & factuality' }).click();
@@ -50,6 +58,7 @@ test('build runs a no-key briefing, audits a finding, and exports it', async ({ 
   await expect(page.getByRole('heading', { name: 'Citation ledger' })).toBeVisible();
   await expect(page.getByRole('list', { name: 'Provider coverage' })).toContainText('OpenAlex: 2 candidates · available · 1 in ledger · 1 ledger abstract');
   await expect(page.getByRole('list', { name: 'Provider coverage' })).toContainText('arXiv: 2 candidates · available · 1 in ledger · 1 ledger abstract');
+  await expect(page.getByRole('list', { name: 'Provider coverage' })).toContainText('Crossref: 2 candidates · available · 1 in ledger · 1 ledger abstract · 1 quoted');
   await expect(page.getByText(sentence, { exact: false }).first()).toBeVisible();
   await expect(page.getByRole('link', { name: /retrieval and factual accuracy in scholarly answers/i })).toHaveAttribute('href', 'https://arxiv.org/abs/2501.00001');
   await page.getByRole('link', { name: 'Citation 1', exact: true }).click();
@@ -59,6 +68,7 @@ test('build runs a no-key briefing, audits a finding, and exports it', async ({ 
   const exported = await download;
   expect(exported.suggestedFilename()).toBe('papertrail-briefing.md');
   expect(await readFile(await exported.path(), 'utf8')).toContain('arXiv: available · 2 candidates · 1 in ledger · 1 ledger abstract');
+  expect(await readFile(await exported.path(), 'utf8')).toContain('Crossref: available · 2 candidates · 1 in ledger · 1 ledger abstract · 1 quoted');
   expect(errors).toEqual([]);
 });
 
@@ -67,15 +77,16 @@ test('a canceled run can be replaced with an honest empty briefing', async ({ pa
   let release: () => void = () => {};
   const pending = new Promise<void>((resolve) => { release = resolve; });
   let canceled = false;
-  await context.route(/https:\/\/(api\.openalex\.org|api\.datacite\.org|api\.semanticscholar\.org)\//, async (route) => {
+  await context.route(/https:\/\/(api\.openalex\.org|api\.datacite\.org|api\.semanticscholar\.org|api\.crossref\.org)\//, async (route) => {
     if (!canceled) {
       await pending;
       await route.abort().catch(() => {});
       return;
     }
+    const host = new URL(route.request().url()).hostname;
     await route.fulfill({
       headers: { 'access-control-allow-origin': '*' },
-      json: new URL(route.request().url()).hostname === 'api.openalex.org' ? { results: [] } : { data: [] },
+      json: host === 'api.openalex.org' ? { results: [] } : host === 'api.crossref.org' ? { message: { items: [] } } : { data: [] },
     });
   });
   await page.goto('./');
@@ -89,9 +100,10 @@ test('a canceled run can be replaced with an honest empty briefing', async ({ pa
   await page.getByRole('button', { name: 'Run briefing' }).click();
   await expect(page.getByRole('status')).toHaveText('Completed with no citations.');
   await expect(page.getByRole('list', { name: 'Provider coverage' }).getByRole('listitem')).toHaveText([
-    'OpenAlex: 0 candidates · empty · 0 in ledger · 0 ledger abstracts',
-    'arXiv: 0 candidates · empty · 0 in ledger · 0 ledger abstracts',
-    'Semantic Scholar: 0 candidates · empty · 0 in ledger · 0 ledger abstracts',
+    'OpenAlex: 0 candidates · empty · 0 in ledger · 0 ledger abstracts · 0 quoted',
+    'arXiv: 0 candidates · empty · 0 in ledger · 0 ledger abstracts · 0 quoted',
+    'Semantic Scholar: 0 candidates · empty · 0 in ledger · 0 ledger abstracts · 0 quoted',
+    'Crossref: 0 candidates · empty · 0 in ledger · 0 ledger abstracts · 0 quoted',
   ]);
   await expect(page.getByText(/coverage gap/)).toBeVisible();
   expect(errors).toEqual([]);
@@ -133,11 +145,15 @@ test('live providers return inspectable citations without page errors', async ({
     }, null, 2));
     await page.screenshot({ path: join(artifacts, 'papertrail-live.png'), fullPage: true });
   }
-  expect(providers.map((line) => line.split(':')[0])).toEqual(['OpenAlex', 'arXiv', 'Semantic Scholar']);
+  const quoted = new Set(await page.locator('.finding:has(.verdict.quoted) .refs a').evaluateAll((links) =>
+    links.map((link) => Number(link.getAttribute('href')?.replace('#citation-', '')))));
+  expect(providers.map((line) => line.split(':')[0])).toEqual(['OpenAlex', 'arXiv', 'Semantic Scholar', 'Crossref']);
   for (const line of providers) {
     const provider = line.split(':')[0];
     const abstractCount = citationMetadata.filter((entry) => entry.endsWith('Abstract: ' + provider)).length;
     expect(line).toContain(`· ${abstractCount} ledger ${abstractCount === 1 ? 'abstract' : 'abstracts'}`);
+    const quoteCount = citationMetadata.filter((entry, index) => quoted.has(index + 1) && entry.endsWith('Abstract: ' + provider)).length;
+    expect(line).toContain(`· ${quoteCount} quoted`);
   }
   console.log('Page console errors:', errors.length);
   expect(errors).toEqual([]);

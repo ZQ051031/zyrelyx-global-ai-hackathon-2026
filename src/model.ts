@@ -1,4 +1,4 @@
-export type Provider = 'OpenAlex' | 'arXiv' | 'Semantic Scholar';
+export type Provider = 'OpenAlex' | 'arXiv' | 'Semantic Scholar' | 'Crossref';
 export type Agent = 'Planner' | 'Searcher' | 'Screener' | 'Synthesizer' | 'Critic';
 export type Activity = {
   agent: Agent;

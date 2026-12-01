@@ -49,7 +49,8 @@ function escapeMd(text: string) {
 function citationCoverage(brief: Briefing, provider: Provider) {
   const kept = brief.citations.filter((citation) => citation.providers.includes(provider));
   const abstracts = kept.filter((citation) => citation.abstract && (citation.abstractProvider ?? citation.providers[0]) === provider);
-  return `${kept.length} in ledger · ${abstracts.length} ledger ${abstracts.length === 1 ? 'abstract' : 'abstracts'}`;
+  const quoted = new Set(brief.findings.flatMap((claim) => claim.verdict === 'Quoted' && claim.evidence ? [claim.evidence.citationId] : []));
+  return `${kept.length} in ledger · ${abstracts.length} ledger ${abstracts.length === 1 ? 'abstract' : 'abstracts'} · ${abstracts.filter((citation) => quoted.has(citation.id)).length} quoted`;
 }
 
 function download(brief: Briefing) {

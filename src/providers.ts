@@ -55,6 +55,7 @@ type Endpoint = {
   parse: (body: unknown) => Paper[];
   timeout?: number;
   retry?: boolean;
+  requireAbstract?: boolean;
 };
 
 type Adapter = {
@@ -98,6 +99,42 @@ function parseArxivRecords(body: unknown): Paper[] {
       url: id ? 'https://arxiv.org/abs/' + id : '',
       abstract: plain(str(description?.description)),
       providers: ['arXiv'],
+    };
+  });
+}
+
+const entities: Record<string, string> = { amp: '&', apos: "'", gt: '>', lt: '<', nbsp: ' ', quot: '"' };
+
+function jatsText(value: unknown): string {
+  const text = str(value).replace(/&(#x[0-9a-f]+|#\d+|amp|apos|gt|lt|nbsp|quot);/gi, (entity, name: string) => {
+    const key = name.toLowerCase();
+    if (!key.startsWith('#')) return entities[key];
+    const hex = key.startsWith('#x');
+    const point = Number.parseInt(key.slice(hex ? 2 : 1), hex ? 16 : 10);
+    return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
+      ? String.fromCodePoint(point) : entity;
+  });
+  return plain(text.replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?(?:[a-z][\w.-]*:)?([a-z][\w.-]*)(?:\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?\/?>/gi,
+      (_tag, localName: string) => /^(?:abstract|p|title|sec|br|list-item)$/i.test(localName) ? ' ' : ''));
+}
+
+function parseCrossref(body: unknown): Paper[] {
+  return collection(record(body).message, 'items').map((raw) => {
+    const item = record(raw);
+    const doi = doiValue(item.DOI);
+    const date = array(array(record(item.published)['date-parts'])[0]);
+    return {
+      title: jatsText(array(item.title)[0]),
+      authors: array(item.author).map((author) => {
+        const { given, family, name } = record(author);
+        return plain(`${str(given)} ${str(family)}`) || plain(str(name));
+      }).filter(Boolean),
+      year: typeof date[0] === 'number' ? date[0] : undefined,
+      doi,
+      url: doi ? doiUrl(doi) : '',
+      abstract: jatsText(item.abstract),
+      providers: ['Crossref'],
     };
   });
 }
@@ -165,6 +202,18 @@ export const adapters: Adapter[] = [
       timeout: 3_000,
     }),
   },
+  {
+    provider: 'Crossref',
+    endpoint: (query) => ({
+      route: 'Crossref search',
+      url: 'https://api.crossref.org/works?' + new URLSearchParams({
+        'query.bibliographic': query, filter: 'has-abstract:true', rows: String(PAGE),
+        select: 'DOI,title,author,published,abstract',
+      }),
+      parse: parseCrossref,
+      requireAbstract: true,
+    }),
+  },
 ];
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {
@@ -222,7 +271,7 @@ export function createLookup(request: Request) {
         if (response.ok) {
           const body: unknown = await response.json();
           const parsed = parse(body);
-          papers = parsed.filter((item) => item.title && item.url);
+          papers = parsed.filter((item) => item.title && item.url && (!endpoint.requireAbstract || item.abstract));
           receipt.count = papers.length;
           receipt.discarded = parsed.length - papers.length;
         } else if (response.status === 429 || response.status >= 500) {

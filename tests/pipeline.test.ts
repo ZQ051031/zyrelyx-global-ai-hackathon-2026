@@ -17,6 +17,7 @@ const openAlex = () => Response.json({ results: [{
 const semantic = () => Response.json({ data: [{
   title, url: 'https://www.semanticscholar.org/paper/fixture', abstract: finding, externalIds: { DOI: doi },
 }] });
+const crossref = (items: object[] = []) => Response.json({ message: { items } });
 const signal = () => new AbortController().signal;
 
 describe('PaperTrail orchestration', () => {
@@ -27,13 +28,13 @@ describe('PaperTrail orchestration', () => {
       const host = new URL(String(input)).hostname;
       starts.add(host);
       const reply = () => host === 'api.openalex.org' ? openAlex() : host === 'api.semanticscholar.org' ? semantic() : new Response('', { status: 403 });
-      if (pending.length < 3) return new Promise((resolve) => pending.push(() => resolve(reply())));
+      if (pending.length < 4) return new Promise((resolve) => pending.push(() => resolve(reply())));
       return Promise.resolve(reply());
     };
     const run = createPipeline(request);
     const events: Activity[] = [];
     const done = run({ question, signal: signal(), emit: (event) => events.push(event) });
-    assert.equal(starts.size, 3);
+    assert.equal(starts.size, 4);
     for (const release of pending) release();
     const brief = await done;
 
@@ -118,6 +119,7 @@ describe('PaperTrail orchestration', () => {
         ] });
       }
       if (url.hostname === 'api.datacite.org') return Response.json({ data: [] });
+      if (url.hostname === 'api.crossref.org') return crossref();
       if (url.pathname.endsWith('/search')) return new Response('', { status: 429, headers: { 'Retry-After': '60' } });
       return url.pathname.endsWith(doi)
         ? Response.json((await semantic().json()).data[0]) : new Response('', { status: 404 });
@@ -142,6 +144,7 @@ describe('PaperTrail orchestration', () => {
         if (++openCalls === 1) return Response.json({ results: 'not a collection' });
         return Response.json({ results: [(await openAlex().json()).results[0], { display_name: 'invalid link', id: 'javascript:alert(1)' }] });
       }
+      if (url.hostname === 'api.crossref.org') return crossref();
       return Response.json({ data: [] });
     };
     const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
@@ -154,11 +157,12 @@ describe('PaperTrail orchestration', () => {
   });
 
   it('returns explicit coverage and no findings when all indexes are empty', async () => {
-    const request: typeof fetch = async (input) => Response.json(
-      new URL(String(input)).hostname === 'api.openalex.org' ? { results: [] } : { data: [] },
-    );
+    const request: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      return host === 'api.crossref.org' ? crossref() : Response.json(host === 'api.openalex.org' ? { results: [] } : { data: [] });
+    };
     const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
-    assert.deepEqual(brief.providers.map((item) => item.status), ['empty', 'empty', 'empty']);
+    assert.deepEqual(brief.providers.map((item) => item.status), ['empty', 'empty', 'empty', 'empty']);
     assert.deepEqual(brief.citations, []);
     assert.deepEqual(brief.findings, []);
     assert.match(brief.disagreements[0], /coverage gap/);
@@ -178,18 +182,47 @@ describe('PaperTrail orchestration', () => {
           descriptions: [{ descriptionType: 'Abstract', description: finding }],
         } }] });
       }
+      if (url.hostname === 'api.crossref.org') return crossref();
       if (url.pathname.endsWith('/search')) return Response.json({ data: [] });
       assert.equal(url.pathname, '/graph/v1/paper/DOI:' + arxivDoi);
       return Response.json({ title, externalIds: { DOI: arxivDoi } });
     };
     const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
     assert.deepEqual(brief.providers.map(({ status, retrieved }) => [status, retrieved]), [
-      ['unavailable', 0], ['available', 2], ['partial', 1],
+      ['unavailable', 0], ['available', 2], ['partial', 1], ['empty', 0],
     ]);
     assert.equal(brief.providers[0].requests[0].status, 429);
     assert.deepEqual(brief.citations[0].providers, ['arXiv', 'Semantic Scholar']);
     assert.equal(brief.citations[0].abstractProvider, 'arXiv');
     assert.equal(brief.findings[0].verdict, 'Quoted');
+  });
+
+  it('normalizes Crossref JATS, merges DOI records, and attributes quoted evidence to the source of the abstract', async () => {
+    const text = 'Retrieval augmented generation improved factual accuracy and reduced errors by 8% when using human-curated sources.';
+    const request: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'api.openalex.org') return openAlex();
+      if (url.hostname === 'api.semanticscholar.org') return semantic();
+      if (url.hostname !== 'api.crossref.org') return new Response('', { status: 403 });
+      assert.equal(url.searchParams.get('filter'), 'has-abstract:true');
+      assert.equal(url.searchParams.get('rows'), '9');
+      return crossref([{
+        DOI: doi.toUpperCase(), title: [title],
+        author: [{ given: 'Fixture', family: 'Author' }, { name: 'Research Group' }],
+        published: { 'date-parts': [[2025, 3, 4]] },
+        abstract: `<jats:p>Research &amp; Development dataset.</jats:p><jats:p>${text.replace('8%', '&#56;%')}</jats:p>`,
+      }, { DOI: '10.1234/no-abstract', title: ['Empty markup'], abstract: '<jats:p/>' }]);
+    };
+    const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
+    assert.equal(brief.citations.length, 1);
+    assert.deepEqual(brief.citations[0].providers, ['OpenAlex', 'Semantic Scholar', 'Crossref']);
+    assert.equal(brief.citations[0].abstract, 'Research & Development dataset. ' + text);
+    assert.equal(brief.citations[0].abstractProvider, 'Crossref');
+    assert.deepEqual(brief.citations[0].authors, ['Fixture Author', 'Research Group']);
+    assert.equal(brief.citations[0].year, 2025);
+    assert.equal(brief.findings[0].verdict, 'Quoted');
+    assert.deepEqual(brief.findings[0].evidence, { citationId: 1, excerpt: text });
+    assert.equal(brief.providers.find((provider) => provider.provider === 'Crossref')?.requests[0].discarded, 1);
   });
 
   it('reports a timed-out request without classifying a user abort as a failure', async () => {
