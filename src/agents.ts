@@ -30,6 +30,7 @@ function merge(a: Paper, b: Paper): Paper {
     doi: primary.doi ?? secondary.doi,
     year: primary.year ?? secondary.year,
     authors: primary.authors.length ? primary.authors : secondary.authors,
+    abstractProvider: primary.abstract ? primary.abstractProvider ?? primary.providers[0] : undefined,
     providers: [...new Set([...a.providers, ...b.providers])],
   };
 }
@@ -83,7 +84,9 @@ export function extract(citations: Citation[], question: string) {
   return {
     findings: unique.slice(0, 5),
     disagreements: contrasts(citations, question),
-    openQuestions: possibleLimits.length ? possibleLimits : [
+    openQuestions: possibleLimits.length ? possibleLimits : !excerpts.length ? [
+      'Which narrower terms, synonyms, or publication identifiers can surface an abstract for this question?',
+    ] : [
       'Do independent studies reproduce these findings on different datasets, populations, or settings?',
       'Which results hold when compared on the same metrics and baselines?',
     ],
@@ -91,6 +94,7 @@ export function extract(citations: Citation[], question: string) {
 }
 
 function contrasts(citations: Citation[], question: string): string[] {
+  if (!citations.some((citation) => citation.abstract)) return ['No abstracts were available to compare. This is a coverage gap, not evidence of agreement.'];
   const positive = /\b(improv\w*|outperform\w*|benefit\w*|gain\w*)\b/i;
   const negative = /\b(no (significant )?(benefit|gain|effect|improvement)|not (significantly )?(improv\w*|outperform\w*)|worse)\b/i;
   const candidates = citations.flatMap((citation) => usefulSentences(citation, question)

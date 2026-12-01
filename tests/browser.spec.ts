@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
+import { join } from 'node:path';
+import { writeFile } from 'node:fs/promises';
 
 const sample = 'How does retrieval augmented generation affect factual accuracy?';
 const sentence = 'Retrieval augmented generation improves factual accuracy when relevant source passages are provided to the model.';
@@ -24,14 +26,14 @@ test('build runs a no-key briefing, audits a finding, and exports it', async ({ 
       abstract_inverted_index: Object.fromEntries(sentence.split(' ').map((word, i) => [word, [i]])),
     }] },
   }));
-  await context.route('https://export.arxiv.org/**', (route) => route.fulfill({
+  await context.route('https://api.datacite.org/**', (route) => route.fulfill({
     headers: { 'access-control-allow-origin': '*' },
-    contentType: 'application/atom+xml',
-    body: `<feed xmlns="http://www.w3.org/2005/Atom"><entry>
-      <title>Retrieval and factual accuracy in scholarly answers</title><id>https://arxiv.org/abs/2501.00001</id>
-      <summary>Our retrieval experiment compared factual accuracy in scholarly answers against a baseline without documents.</summary>
-      <published>2025-01-01T00:00:00Z</published>
-      <author><name>Fixture Author</name></author></entry></feed>`,
+    json: { data: [{ attributes: {
+      titles: [{ title: 'Retrieval and factual accuracy in scholarly answers' }],
+      doi: '10.48550/arxiv.2501.00001',
+      descriptions: [{ descriptionType: 'Abstract', description: 'Our retrieval experiment compared factual accuracy in scholarly answers against a baseline without documents.' }],
+      publicationYear: 2025, creators: [{ name: 'Fixture Author' }],
+    } }] },
   }));
   await context.route('https://api.semanticscholar.org/**', (route) => route.fulfill({
     headers: { 'access-control-allow-origin': '*' }, json: { data: [] },
@@ -54,10 +56,44 @@ test('build runs a no-key briefing, audits a finding, and exports it', async ({ 
   expect(errors).toEqual([]);
 });
 
+test('a canceled run can be replaced with an honest empty briefing', async ({ page, context }) => {
+  const errors = monitor(page);
+  let release: () => void = () => {};
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let canceled = false;
+  await context.route(/https:\/\/(api\.openalex\.org|api\.datacite\.org|api\.semanticscholar\.org)\//, async (route) => {
+    if (!canceled) {
+      await pending;
+      await route.abort().catch(() => {});
+      return;
+    }
+    await route.fulfill({
+      headers: { 'access-control-allow-origin': '*' },
+      json: new URL(route.request().url()).hostname === 'api.openalex.org' ? { results: [] } : { data: [] },
+    });
+  });
+  await page.goto('./');
+  await page.getByRole('button', { name: 'Retrieval & factuality' }).click();
+  await page.getByRole('button', { name: 'Run briefing' }).click();
+  await expect(page.getByRole('log')).toContainText('Searching:');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('status')).toHaveText('Run canceled.');
+  canceled = true;
+  release();
+  await page.getByRole('button', { name: 'Run briefing' }).click();
+  await expect(page.getByRole('status')).toHaveText('Completed with no citations.');
+  await expect(page.getByRole('list', { name: 'Provider coverage' }).getByRole('listitem')).toHaveText([
+    'OpenAlex: 0 · empty', 'arXiv: 0 · empty', 'Semantic Scholar: 0 · empty',
+  ]);
+  await expect(page.getByText(/coverage gap/)).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('live providers return inspectable citations without page errors', async ({ page }) => {
   test.skip(process.env.PAPERTRAIL_LIVE !== '1', 'Optional live scholarly API check');
   const errors = monitor(page);
-  await page.goto('./');
+  const response = await page.goto('./');
+  expect(response?.status()).toBe(200);
   await page.getByRole('button', { name: 'Retrieval & factuality' }).click();
   await page.getByRole('button', { name: 'Run briefing' }).click();
   await expect(page.getByRole('status')).toHaveText('Briefing ready.', { timeout: 32_000 });
@@ -65,10 +101,31 @@ test('live providers return inspectable citations without page errors', async ({
   await expect(trace).toContainText('Audit complete:');
   await expect(page.locator('.citation > a').first()).toHaveAttribute('href', /^https:\/\//);
   await expect(page.locator('.finding .verdict').first()).toHaveText('Quoted');
-  console.log('Live coverage:', await page.getByRole('list', { name: 'Provider coverage' }).innerText());
-  console.log('Live excerpt:', await page.locator('.finding').first().innerText());
-  console.log('Live citation:', await page.locator('.citation > a').first().getAttribute('href'));
-  console.log('Live source title:', await page.locator('.citation > a').first().innerText());
+  const ledger = await page.locator('.citation').allTextContents();
+  const labels = await page.locator('.finding .verdict').allTextContents();
+  const traceText = await trace.innerText();
+  const findings = await page.locator('.finding').allInnerTexts();
+  const providers = await page.getByRole('list', { name: 'Provider coverage' }).allInnerTexts();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: /download markdown/i }).click();
+  const exported = await download;
+  expect(exported.suggestedFilename()).toBe('papertrail-briefing.md');
+  console.log('Document HTTP:', response?.status());
+  console.log('Live coverage:', providers.join('\n'));
+  console.log('Live trace:', traceText);
+  console.log('Ranked sources:', (await page.locator('.citation > a + p').allTextContents()).join('\n'));
+  console.log('Audit labels:', labels.join(', '));
+  console.log('Live excerpt:', findings[0]);
+  const artifacts = process.env.PAPERTRAIL_ARTIFACTS_DIR;
+  if (artifacts) {
+    await exported.saveAs(join(artifacts, 'papertrail-briefing.md'));
+    await writeFile(join(artifacts, 'live-report.json'), JSON.stringify({
+      url: page.url(), httpStatus: response?.status(), providers, ledger, labels, findings, trace: traceText, errors,
+    }, null, 2));
+    await page.screenshot({ path: join(artifacts, 'papertrail-live.png'), fullPage: true });
+  }
+  await expect(page.locator('.citation', { hasText: 'Abstract: OpenAlex' }).first()).toBeAttached();
+  await expect(page.locator('.citation', { hasText: 'Abstract: arXiv' }).first()).toBeAttached();
   console.log('Page console errors:', errors.length);
   expect(errors).toEqual([]);
 });

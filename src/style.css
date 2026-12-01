@@ -57,7 +57,7 @@ textarea { min-height: 89px; resize: vertical; line-height: 1.4; }
 .stages li, .coverage li { font: .65rem var(--mono); background: #f7f9f5; padding: 5px 6px; border: 1px solid #d4ded0; border-radius: 5px; }
 .stages li[data-status="working"] { border-color: #498368; }
 .stages li[data-status="done"], .coverage .available { background: #d7eadb; color: #224d39; }
-.stages li[data-status="warning"], .coverage .unavailable, .coverage .partial { background: #f4e7c9; color: #664719; }
+.stages li[data-status="warning"], .coverage .unavailable, .coverage .partial, .coverage .empty { background: #f4e7c9; color: #664719; }
 #activity-log { margin: 0; padding: 0; list-style: none; max-height: 470px; overflow: auto; }
 .event { display: grid; grid-template-columns: 1fr auto; gap: 2px 3px; border-left: 3px solid #7d9e8a; padding: 7px 7px 7px 9px; margin: 0 3px 6px 0; background: #fbfaf5; border-radius: 0 5px 5px 0; font-size: .74rem; }
 .event.warning { border-left-color: #ad7938; }

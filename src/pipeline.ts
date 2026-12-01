@@ -1,7 +1,6 @@
 import { critique, extract, plan, screen } from './agents.ts';
-import type { Activity, Briefing, Citation, DraftClaim, ModelSettings, Request } from './model.ts';
-import { adapters, createLookup, scholarlyUrl } from './providers.ts';
-import type { AtomParser } from './providers.ts';
+import type { Activity, Briefing, Citation, Coverage, DraftClaim, ModelSettings, Paper, Request, SearchReceipt } from './model.ts';
+import { adapters, createLookup, describeReceipt, isSuccessful, scholarlyUrl, semanticIdentifier } from './providers.ts';
 
 async function modelDraft(
   question: string, citations: Citation[], settings: ModelSettings, request: Request, signal: AbortSignal,
@@ -49,8 +48,8 @@ type Run = {
   model?: ModelSettings;
 };
 
-export function createPipeline(request: Request = fetch, readAtom?: AtomParser) {
-  const lookup = createLookup(request, readAtom);
+export function createPipeline(request: Request = fetch) {
+  const lookup = createLookup(request);
   return async ({ question, emit, signal, model }: Run): Promise<Briefing> => {
     signal.throwIfAborted();
     question = question.trim();
@@ -65,34 +64,73 @@ export function createPipeline(request: Request = fetch, readAtom?: AtomParser) 
     for (const facet of facets) event('Planner', 'done', facet.question);
 
     const workers = await Promise.all(adapters.map(async (adapter, index) => {
+      const start = performance.now();
       const provider = adapter.provider;
       const log = (status: Activity['status'], message: string) => {
         signal.throwIfAborted();
         emit({ agent: 'Searcher', provider, status, message });
       };
-      const papers = [];
-      let successes = 0;
-      for (const facet of [facets[0], facets[index === 1 ? 2 : 1]]) {
-        log('working', `Searching: ${facet.query}`);
-        try {
-          const found = await lookup(adapter, facet.query, signal, (message) => log('warning', message));
-          papers.push(...found.papers);
-          successes++;
-          log('done', `${found.papers.length} results${found.cached ? ' (from cache)' : ''}.`);
-        } catch (error) {
-          log('warning', `${error instanceof Error ? error.message : 'Provider unavailable'}. Continuing with available sources.`);
-          break;
-        }
-      }
-      return {
-        papers,
-        coverage: {
-          provider,
-          status: !successes ? 'unavailable' as const : successes === 1 ? 'partial' as const : 'available' as const,
-          retrieved: papers.length,
-        },
+      const papers: Paper[] = [];
+      const receipts: SearchReceipt[] = [];
+      let elapsedMs = 0;
+      const search = async (endpoint: Parameters<typeof lookup>[0]) => {
+        const found = await lookup(endpoint, signal, (receipt, retry) => {
+          receipts.push(receipt);
+          const bad = !isSuccessful(receipt) || receipt.discarded > 0;
+          log(bad ? 'warning' : 'done', describeReceipt(receipt) + (retry ? ' · retrying once' : ''));
+        });
+        papers.push(...found);
+        elapsedMs = Math.round(performance.now() - start);
+        return receipts.at(-1)!;
       };
+      const primary = facets[0].query;
+      log('working', `Searching: ${primary}`);
+      const first = await search(adapter.endpoint(primary));
+      const outcomes = [first];
+      if (isSuccessful(first) || first.issue) {
+        const fallbackQuery = primary.split(' ').slice(0, 3).join(' ');
+        const query = !first.count && fallbackQuery !== primary ? fallbackQuery : facets[index === 1 ? 2 : 1].query;
+        log('working', `Searching: ${query}`);
+        outcomes.push(await search(adapter.endpoint(query)));
+      }
+      const finish = (recovered = false) => {
+        const succeeded = outcomes.filter(isSuccessful);
+        const complete = succeeded.length === 2 && succeeded.every((receipt) => !receipt.discarded);
+        const empty = succeeded.some((receipt) => !receipt.discarded);
+        const status: Coverage['status'] = papers.length
+          ? complete && !recovered ? 'available' : 'partial'
+          : empty ? 'empty' : 'unavailable';
+        const coverage: Coverage = {
+          provider, status, retrieved: papers.length, requests: receipts,
+          elapsedMs,
+        };
+        return { papers, coverage };
+      };
+      return { search, finish, log, papers, provider };
     }));
+
+    const semantic = workers.find((worker) => worker.provider === 'Semantic Scholar')!;
+    let recovered = false;
+    if (!semantic.papers.some((paper) => paper.abstract)) {
+      const seeds = screen(workers.filter((worker) => worker !== semantic).flatMap((worker) => worker.papers), question, 18);
+      const dois = [...new Set(seeds.flatMap((paper) => paper.doi ? [paper.doi] : []))];
+      const registrants = new Set<string>();
+      const diverse = dois.filter((doi) => {
+        const registrant = doi.split('/')[0];
+        if (registrants.has(registrant)) return false;
+        registrants.add(registrant);
+        return true;
+      });
+      const selected = [...new Set([...diverse, ...dois])].slice(0, 3);
+      if (selected.length) {
+        const before = semantic.papers.length;
+        semantic.log('working', 'Keyword search yielded no abstracts; checking up to three independently discovered DOIs.');
+        for (const doi of selected) {
+          await semantic.search(semanticIdentifier(doi));
+        }
+        recovered = semantic.papers.length > before;
+      }
+    }
 
     const results = workers.flatMap((worker) => worker.papers);
     event('Screener', 'working', `Deduplicating and ranking ${results.length} candidate records.`);
@@ -118,7 +156,7 @@ export function createPipeline(request: Request = fetch, readAtom?: AtomParser) 
     event('Critic', flagged ? 'warning' : 'done', `Audit complete: ${flagged} unsupported of ${findings.length} findings.`);
     return {
       question, facets, citations, ...draft, findings, mode,
-      providers: workers.map((worker) => worker.coverage),
+      providers: workers.map((worker) => worker.finish(worker === semantic && recovered).coverage),
     };
   };
 }

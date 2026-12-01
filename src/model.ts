@@ -15,7 +15,25 @@ export type Paper = {
   url: string;
   doi?: string;
   abstract: string;
+  abstractProvider?: Provider;
   providers: Provider[];
+};
+
+export type SearchReceipt = {
+  route: string;
+  status: number | 'blocked' | 'timeout';
+  elapsedMs: number;
+  count: number;
+  discarded: number;
+  cached?: boolean;
+  issue?: string;
+};
+export type Coverage = {
+  provider: Provider;
+  status: 'available' | 'partial' | 'empty' | 'unavailable';
+  retrieved: number;
+  elapsedMs: number;
+  requests: SearchReceipt[];
 };
 
 export type Citation = Paper & { id: number; relevance: number };
@@ -33,7 +51,7 @@ export type Briefing = {
   disagreements: string[];
   openQuestions: string[];
   mode: 'extractive' | 'model';
-  providers: { provider: Provider; status: 'available' | 'partial' | 'unavailable'; retrieved: number }[];
+  providers: Coverage[];
 };
 
 export type ModelSettings = { baseUrl: string; key: string; model: string };

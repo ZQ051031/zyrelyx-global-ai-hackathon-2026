@@ -15,31 +15,34 @@
 
 ```mermaid
 flowchart TD
-    UI["Browser UI"] --> P["Planner"]
-    P --> OA["Searcher: OpenAlex"]
-    P --> AR["Searcher: arXiv"]
-    P --> SS["Searcher: Semantic Scholar"]
-    OA --> R["Screener"]
-    AR --> R
-    SS --> R
-    R --> S["Synthesizer: extractive by default"]
-    S -. optional .-> M["User-selected OpenAI-compatible endpoint"]
+    UI["Browser: question, cancel, live trail"] --> P["Planner: topic, evaluation, comparison"]
+    subgraph worker["Dedicated Web Worker"]
+        P --> OA["OpenAlex search"]
+        P --> AR["arXiv records via DataCite"]
+        P --> SS["Semantic Scholar keyword search"]
+        OA & AR --> DOI["If needed: select up to 3 DOI lookups"]
+        SS -. no usable abstract .-> DOI
+        OA & AR & SS & DOI --> R["Screener: deduplicate, rank, preserve provenance"]
+        R --> S["Synthesizer: cited excerpts, contrasts, open questions"]
+        S --> C["Critic: quoted, related, unsupported"]
+    end
+    S -. optional summaries .-> M["User-selected HTTPS model endpoint"]
     M -. candidate findings .-> S
-    S --> C["Critic"]
-    C --> B["Briefing and citation ledger"]
-    P & OA & AR & SS & R & S & C -. activity events .-> UI
-    B --> UI
+    worker -. structured activity and request receipts .-> UI
+    C --> B["Citation ledger and Markdown export"]
 ```
 
 | Agent | Responsibility |
 | --- | --- |
 | Planner | Keeps the original question and derives evaluation and comparison facets. The queries use normalized content terms. |
-| Searchers | Three independent provider jobs run concurrently. Each issues at most two queries sequentially, requests nine records per query, and uses a bounded retry and timeout. Each successful query is cached in worker memory for five minutes. |
-| Screener | Merges connected DOI and normalized-title matches, keeps the richest available abstract, records provider provenance, and ranks up to eight papers by weighted title and abstract term overlap. |
+| Searchers | Start all three keyword searches in parallel and run at most one follow-up per provider sequentially. Broaden an empty search; retain existing results if a follow-up fails. If Semantic Scholar has no abstracts from search, try up to three DOI lookups from ranked OpenAlex and arXiv candidates, preferring different registration prefixes. This is enrichment, not an independent keyword result. |
+| Screener | Merges papers connected by DOI or normalized title, keeps the richest abstract, and records both the catalog sources and the catalog that supplied the chosen text. Ranks up to eight papers using title coverage (64%) and abstract coverage (36%) of the question’s content terms. The score is relevance, not confidence. |
 | Synthesizer | Picks relevant abstract sentences from distinct papers. It reports a possible contrast only when abstracts show opposed wording with some shared terms. The open questions are cited limitations when available or prompts for further research. |
 | Critic | Checks citation IDs and searches cited abstracts for an exact sentence or a close lexical match. Number and negation mismatches are guardrails. A related excerpt is **not** proof of entailment. Unsupported claims stay visible and flagged. |
 
-The typed pipeline runs in a dedicated Web Worker, and the page renders its activity events as they arrive. The browser's DOM parser handles Atom XML if arXiv supplies it. Cancel terminates the worker and its outstanding requests. A provider's failure does not discard other providers' results.
+**Execution budget.** Searches request at most nine records per response. Responses are validated before screening. A request can retry once on rate limits, transient server errors, timeouts, or an opaque network failure. An exposed `Retry-After` longer than two seconds ends that route rather than retrying early. DOI checks are sequential, have shorter timeouts, and do not retry. Valid responses are cached in worker memory for five minutes. Cancel terminates the worker, its outstanding requests, and its cache; a new run starts fresh.
+
+**Evidence trail.** The worker sends typed events as it progresses. The UI and Markdown distinguish full, partial, empty, and unavailable provider coverage, and record each attempt's HTTP status when visible, elapsed time, and usable/discarded counts. An opaque browser failure does not expose the underlying status. No papers, or papers without usable abstracts, produce an explicit evidence gap rather than a generated answer.
 
 ## Run locally
 
@@ -60,7 +63,7 @@ npm run test:browser
 PAPERTRAIL_LIVE=1 npm run test:browser
 ```
 
-The regular browser smoke check uses deterministic provider fixtures; the opt-in check uses the actual services. To run the same check against a deployment, set `PAPERTRAIL_URL` to its full base URL ending in `/`. CI runs the unit suite, build, and deterministic Chromium check.
+The regular browser smoke checks use deterministic provider fixtures; the opt-in check uses the actual services and requires inspectable OpenAlex and arXiv abstract citations. To check a deployment, set `PAPERTRAIL_URL` to its full base URL ending in `/`. Set `PAPERTRAIL_ARTIFACTS_DIR` to an existing directory to save the Markdown download, browser evidence report, and screenshot. CI runs the unit suite, build, and deterministic Chromium checks.
 
 ## Deploy to GitHub Pages
 
@@ -71,7 +74,8 @@ The regular browser smoke check uses deterministic provider fixtures; the opt-in
 
 ## Data, privacy, and limitations
 
-- The selected scholarly services receive topic search terms. arXiv's public Atom endpoint can respond without CORS headers, and unauthenticated Semantic Scholar can respond with HTTP 429. Browsers cannot read non-CORS responses. PaperTrail logs failures and can complete using responding providers; it never fabricates a source. Coverage depends on public limits and availability.
+- The selected scholarly services receive topic search terms. arXiv's Atom endpoint returned HTTP 200 without an `Access-Control-Allow-Origin` header for the Pages origin, so PaperTrail searches arXiv's [DataCite-registered DOIs](https://info.arxiv.org/help/doi.html) under prefix `10.48550` and links the results to arXiv. This covers registered metadata, not necessarily every Atom result. No proxy is used.
+- Semantic Scholar's anonymous keyword endpoint returned HTTP 429 without CORS headers in direct probes. The browser can report only a network/CORS failure for such a response. Single-DOI requests can return readable HTTP 200 or 404 responses; lookup coverage is marked partial when records are recovered. No quota is purchased and no scholarly API key is required.
 - With no model settings the app quotes retrieved abstracts, rather than generating factual claims from model memory. If you enable the model hook, the supplied key, question, and abstract excerpts go directly to the CORS-enabled HTTPS endpoint you choose. Settings are kept in page memory only. An unusable response falls back to the extractive findings.
 - The brief is based on retrieved abstracts, not full-paper appraisal or a systematic review. The Critic checks attribution and lexical evidence, not experimental validity. Absence of a detected disagreement does not show consensus.
 
@@ -84,7 +88,7 @@ The regular browser smoke check uses deterministic provider fixtures; the opt-in
 | [Node.js](https://nodejs.org/) and [Node type declarations](https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/node) | Build runtime, native test runner, and types; MIT (Node distributions also ship separately licensed components). |
 | [Playwright and Chromium](https://playwright.dev/) | Browser checks; Playwright Apache-2.0, [Chromium licenses](https://chromium.googlesource.com/chromium/src/+/main/LICENSE). |
 | [OpenAlex API](https://docs.openalex.org/) | Scholarly metadata and indexed abstracts; [OpenAlex data is CC0](https://openalex.org/). Source works can have separate rights. |
-| [arXiv API](https://info.arxiv.org/help/api/index.html) | Atom search and metadata; [API terms](https://info.arxiv.org/help/api/tou.html), paper rights vary by submission. |
+| [arXiv](https://info.arxiv.org/) via [DataCite REST API](https://support.datacite.org/reference/introduction) | DOI-registered arXiv titles, authors, and abstracts via DataCite metadata ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)); linked papers retain their individual licenses. The [Atom API](https://info.arxiv.org/help/api/index.html) was diagnosed but is not called by the app. |
 | [Semantic Scholar Graph API](https://www.semanticscholar.org/product/api) | Scholarly search and metadata; [API license terms](https://www.semanticscholar.org/product/api/license). |
 | [Chat Completions protocol](https://platform.openai.com/docs/api-reference/chat) | Optional user-selected compatible service, subject to its own terms. No vendor SDK is bundled. |
 | [GitHub Actions](https://github.com/features/actions) and [GitHub Pages](https://pages.github.com/) | CI and hosting; official [checkout](https://github.com/actions/checkout) and [setup-node](https://github.com/actions/setup-node) actions are MIT. |
@@ -97,7 +101,7 @@ PaperTrail's core was written for the December 1–7, 2026 sprint. Its [rubric](
 
 | Criterion | PaperTrail |
 | --- | --- |
-| Technical architecture & engineering depth (35%) | Typed workers and event messages, bounded parallel fetches, caches, aborts, and deterministic orchestration tests. |
-| Innovation & originality (25%) | A briefing carries a citation ledger, evidence excerpts, audit labels, and visible gaps in provider coverage. |
-| Real-world utility & scalability (25%) | No key or backend required; client-side execution, fixed retrieval bounds, and portable Markdown. |
-| Execution & demo clarity (15%) | A working browser flow with visible agent activity, source inspection, and an export in a single run. |
+| Technical architecture & engineering depth (35%) | Inspect the typed worker, parallel fan-out, bounded identifier fallback, validated record joins, and tests for malformed responses, cancellation, and partial coverage. |
+| Innovation & originality (25%) | The brief carries evidence receipts: the origin of each abstract, its citation ID, the exact or nearest passage, and what the Critic could not verify. |
+| Real-world utility & scalability (25%) | No key or backend for ordinary research. Fixed retrieval bounds and cached responses limit client work and public API calls. Researchers can take the Markdown audit trail with them. |
+| Execution & demo clarity (15%) | The live walkthrough goes from question to two independently sourced excerpts, a visible provider recovery, and an exported brief. |

@@ -1,4 +1,4 @@
-import type { Paper, Provider, Request } from './model.ts';
+import type { Paper, Provider, Request, SearchReceipt } from './model.ts';
 import { plain } from './text.ts';
 
 const PAGE = 9;
@@ -35,6 +35,10 @@ function doiValue(raw: unknown): string | undefined {
   return /^10\.\d{4,9}\/\S+$/.test(value) ? value : undefined;
 }
 
+function doiUrl(doi: string): string {
+  return 'https://doi.org/' + doi.split('/').map(encodeURIComponent).join('/');
+}
+
 function abstractFromIndex(raw: unknown): string {
   const words: string[] = [];
   for (const [word, positions] of Object.entries(record(raw))) {
@@ -45,84 +49,121 @@ function abstractFromIndex(raw: unknown): string {
   return words.filter(Boolean).join(' ');
 }
 
+type Endpoint = {
+  route: string;
+  url: string;
+  parse: (body: unknown) => Paper[];
+  timeout?: number;
+  retry?: boolean;
+};
+
 type Adapter = {
   provider: Provider;
-  endpoint: (query: string) => string;
-  parse: (response: Response, parseAtom: AtomParser) => Promise<Paper[]>;
+  endpoint: (query: string) => Endpoint;
 };
 
-const arxivNs = 'http://www.w3.org/2005/Atom';
-export type AtomParser = (xml: string) => Paper[] | Promise<Paper[]>;
+function collection(body: unknown, field: string): unknown[] {
+  const items = record(body)[field];
+  if (!Array.isArray(items)) throw new Error('Malformed response: missing ' + field + ' array');
+  return items;
+}
 
-export const parseAtom: AtomParser = (xml) => {
-  const doc = new DOMParser().parseFromString(xml, 'application/xml');
-  if (doc.querySelector('parsererror') || doc.documentElement.localName !== 'feed') {
-    throw new Error('Unexpected Atom response');
-  }
-  const read = (node: Element, tag: string) => plain(node.getElementsByTagNameNS(arxivNs, tag)[0]?.textContent ?? '');
-  return Array.from(doc.getElementsByTagNameNS(arxivNs, 'entry')).map((item) => ({
-    title: read(item, 'title'),
-    authors: Array.from(item.getElementsByTagNameNS(arxivNs, 'author')).map((author) => read(author, 'name')).filter(Boolean),
-    year: Number(read(item, 'published').slice(0, 4)) || undefined,
-    doi: doiValue(item.getElementsByTagNameNS('http://arxiv.org/schemas/atom', 'doi')[0]?.textContent),
-    url: scholarlyUrl(read(item, 'id').replace(/^http:/, 'https:')),
-    abstract: read(item, 'summary'),
-    providers: ['arXiv'],
-  }));
-};
+function parseOpenAlex(body: unknown): Paper[] {
+  return collection(body, 'results').map((raw) => {
+    const item = record(raw);
+    const doi = doiValue(item.doi);
+    return {
+      title: plain(str(item.display_name)),
+      authors: array(item.authorships).map((authorship) => str(record(record(authorship).author).display_name)).filter(Boolean),
+      year: typeof item.publication_year === 'number' ? item.publication_year : undefined,
+      doi,
+      url: doi ? doiUrl(doi) : scholarlyUrl(str(record(item.primary_location).landing_page_url)) || scholarlyUrl(str(item.id)),
+      abstract: plain(abstractFromIndex(item.abstract_inverted_index)),
+      providers: ['OpenAlex'],
+    };
+  });
+}
+
+function parseArxivRecords(body: unknown): Paper[] {
+  return collection(body, 'data').map((raw) => {
+    const item = record(record(raw).attributes);
+    const doi = doiValue(item.doi);
+    const id = doi?.match(/^10\.48550\/arxiv\.((?:\d{4}\.\d{4,5}|[a-z.-]+\/\d{7})(?:v\d+)?)$/)?.[1];
+    const description = array(item.descriptions).map(record).find((entry) => entry.descriptionType === 'Abstract');
+    return {
+      title: plain(str(record(array(item.titles)[0]).title)),
+      authors: names(item.creators),
+      year: typeof item.publicationYear === 'number' ? item.publicationYear : undefined,
+      doi,
+      url: id ? 'https://arxiv.org/abs/' + id : '',
+      abstract: plain(str(description?.description)),
+      providers: ['arXiv'],
+    };
+  });
+}
+
+const semanticBase = 'https://api.semanticscholar.org/graph/v1/paper/';
+const semanticFields = 'title,authors,year,url,abstract,externalIds';
+
+function parseSemantic(raw: unknown): Paper {
+  const item = record(raw);
+  const doi = doiValue(record(item.externalIds).DOI);
+  return {
+    title: plain(str(item.title)),
+    authors: names(item.authors),
+    year: typeof item.year === 'number' ? item.year : undefined,
+    doi,
+    url: scholarlyUrl(str(item.url)) || (doi ? doiUrl(doi) : ''),
+    abstract: plain(str(item.abstract)),
+    providers: ['Semantic Scholar'],
+  };
+}
+
+export function semanticIdentifier(doi: string): Endpoint {
+  return {
+    route: 'Semantic Scholar DOI ' + doi,
+    url: semanticBase + 'DOI:' + doi.split('/').map(encodeURIComponent).join('/') + '?' + new URLSearchParams({ fields: semanticFields }),
+    parse: (body) => {
+      const paper = parseSemantic(body);
+      return [{ ...paper, doi: paper.doi ?? doi, url: paper.url || doiUrl(doi) }];
+    },
+    retry: false,
+    timeout: 2_500,
+  };
+}
 
 export const adapters: Adapter[] = [
   {
     provider: 'OpenAlex',
-    endpoint: (query) => 'https://api.openalex.org/works?' + new URLSearchParams({
-      search: query, 'per-page': String(PAGE),
-      select: 'id,doi,display_name,publication_year,authorships,abstract_inverted_index,primary_location',
+    endpoint: (query) => ({
+      route: 'OpenAlex search',
+      url: 'https://api.openalex.org/works?' + new URLSearchParams({
+        search: query, 'per-page': String(PAGE),
+        select: 'id,doi,display_name,publication_year,authorships,abstract_inverted_index,primary_location',
+      }),
+      parse: parseOpenAlex,
     }),
-    async parse(response) {
-      return array(record(await response.json()).results).map((raw) => {
-        const item = record(raw);
-        const doi = doiValue(item.doi);
-        return {
-          title: plain(str(item.display_name)),
-          authors: array(item.authorships).map((authorship) => str(record(record(authorship).author).display_name)).filter(Boolean),
-          year: typeof item.publication_year === 'number' ? item.publication_year : undefined,
-          doi,
-          url: doi ? 'https://doi.org/' + doi : scholarlyUrl(str(record(item.primary_location).landing_page_url)) || scholarlyUrl(str(item.id)),
-          abstract: plain(abstractFromIndex(item.abstract_inverted_index)),
-          providers: ['OpenAlex'],
-        };
-      });
-    },
   },
   {
     provider: 'arXiv',
-    endpoint: (query) => 'https://export.arxiv.org/api/query?' + new URLSearchParams({
-      search_query: 'all:"' + query.replace(/["\\]/g, ' ') + '"',
-      max_results: String(PAGE), sortBy: 'relevance',
+    endpoint: (query) => ({
+      route: 'arXiv records via DataCite',
+      url: 'https://api.datacite.org/dois?' + new URLSearchParams({
+        query: 'prefix:10.48550 AND titles.title:(' + query.split(' ').map((word) => '"' + word + '"').join(' OR ') + ')',
+        'page[size]': String(PAGE),
+      }),
+      parse: parseArxivRecords,
+      timeout: 8_000,
     }),
-    async parse(response, readAtom) {
-      return readAtom(await response.text());
-    },
   },
   {
     provider: 'Semantic Scholar',
-    endpoint: (query) => 'https://api.semanticscholar.org/graph/v1/paper/search?' + new URLSearchParams({
-      query, limit: String(PAGE), fields: 'title,authors,year,url,abstract,externalIds',
+    endpoint: (query) => ({
+      route: 'Semantic Scholar search',
+      url: semanticBase + 'search?' + new URLSearchParams({ query, limit: String(PAGE), fields: semanticFields }),
+      parse: (body) => collection(body, 'data').map(parseSemantic),
+      timeout: 3_000,
     }),
-    async parse(response) {
-      return array(record(await response.json()).data).map((raw) => {
-        const item = record(raw);
-        return {
-          title: plain(str(item.title)),
-          authors: names(item.authors),
-          year: typeof item.year === 'number' ? item.year : undefined,
-          doi: doiValue(record(item.externalIds).DOI),
-          url: scholarlyUrl(str(item.url)),
-          abstract: plain(str(item.abstract)),
-          providers: ['Semantic Scholar'],
-        };
-      });
-    },
   },
 ];
 
@@ -147,44 +188,75 @@ function retryMillis(header: string | null): number {
   return Number.isFinite(ms) ? Math.max(0, ms) : 750;
 }
 
-export function createLookup(request: Request, readAtom: AtomParser = parseAtom) {
-  const cache = new Map<string, { papers: Paper[]; expires: number }>();
-  return async (adapter: Adapter, query: string, signal: AbortSignal, warn: (message: string) => void) => {
-    signal.throwIfAborted();
-    const url = adapter.endpoint(query);
-    const hit = cache.get(url);
-    if (hit && hit.expires > Date.now()) return { papers: hit.papers, cached: true };
+export function describeReceipt(receipt: SearchReceipt): string {
+  const status = receipt.status === 'blocked' ? 'Network/CORS (HTTP status unavailable)'
+    : receipt.status === 'timeout' ? 'Timeout'
+      : 'HTTP ' + receipt.status + (receipt.status === 429 ? ' (rate limited)' : '');
+  return `${receipt.route}: ${status} · ${receipt.count} usable · ${receipt.elapsedMs} ms` +
+    (receipt.discarded ? ` · ${receipt.discarded} malformed records discarded` : '') +
+    (receipt.issue ? ` · ${receipt.issue}` : '') + (receipt.cached ? ' · from cache' : '');
+}
 
-    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-      let response: Response;
+export function createLookup(request: Request) {
+  const cache = new Map<string, { papers: Paper[]; receipt: SearchReceipt; expires: number }>();
+  return async (endpoint: Endpoint, signal: AbortSignal, report: (receipt: SearchReceipt, retry: boolean) => void) => {
+    signal.throwIfAborted();
+    const { url, route, parse } = endpoint;
+    const hit = cache.get(url);
+    if (hit && hit.expires > Date.now()) {
+      report({ ...hit.receipt, cached: true, elapsedMs: 0 }, false);
+      return hit.papers;
+    }
+
+    const attempts = endpoint.retry === false ? 1 : ATTEMPTS;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const start = performance.now();
+      const timeout = AbortSignal.timeout(endpoint.timeout ?? 6_000);
+      const combined = AbortSignal.any([signal, timeout]);
+      const receipt: SearchReceipt = { route, status: 'blocked', elapsedMs: 0, count: 0, discarded: 0 };
+      let retryDelay: number | undefined;
+      let papers: Paper[] = [];
       try {
-        response = await request(url, {
-          signal: AbortSignal.any([signal, AbortSignal.timeout(6_000)]),
-          credentials: 'omit',
-        });
-      } catch (error) {
+        const response = await request(url, { signal: combined, credentials: 'omit' });
+        receipt.status = response.status;
+        if (response.ok) {
+          const body: unknown = await response.json();
+          const parsed = parse(body);
+          papers = parsed.filter((item) => item.title && item.url);
+          receipt.count = papers.length;
+          receipt.discarded = parsed.length - papers.length;
+        } else if (response.status === 429 || response.status >= 500) {
+          retryDelay = retryMillis(response.headers.get('Retry-After'));
+        }
+      } catch {
         signal.throwIfAborted();
-        const detail = error instanceof Error && error.name === 'TimeoutError'
-          ? 'request timed out' : 'request blocked by CORS or unavailable from this browser';
-        if (attempt === ATTEMPTS) throw new Error(detail);
-        warn(detail + '; retrying once');
-        await pause(750, signal);
+        if (timeout.aborted) {
+          receipt.status = 'timeout';
+          retryDelay = 750;
+        } else if (receipt.status === 'blocked') {
+          retryDelay = 750;
+        } else {
+          receipt.issue = 'Malformed provider payload';
+        }
+      }
+      signal.throwIfAborted();
+      receipt.elapsedMs = Math.round(performance.now() - start);
+      const retry = attempt < attempts && retryDelay !== undefined && retryDelay <= 2_000;
+      report(receipt, retry);
+      if (retry) {
+        await pause(retryDelay!, signal);
         continue;
       }
-      if (response.ok) {
-        const papers = (await adapter.parse(response, readAtom)).filter((item) => item.title && item.url);
+      if (isSuccessful(receipt) && !receipt.discarded) {
         if (cache.size >= 60) cache.delete(cache.keys().next().value!);
-        cache.set(url, { papers, expires: Date.now() + CACHE_MS });
-        return { papers, cached: false };
+        cache.set(url, { papers, receipt, expires: Date.now() + CACHE_MS });
       }
-      const detail = response.status === 429 ? 'HTTP 429 (rate limited)' : 'HTTP ' + response.status;
-      const delay = retryMillis(response.headers.get('Retry-After'));
-      if (attempt === ATTEMPTS || (response.status !== 429 && response.status < 500) || delay > 2_000) {
-        throw new Error(detail);
-      }
-      warn(detail + '; retrying once');
-      await pause(delay, signal);
+      return papers;
     }
-    throw new Error('Search did not complete');
+    return [];
   };
+}
+
+export function isSuccessful(receipt: SearchReceipt): boolean {
+  return typeof receipt.status === 'number' && receipt.status >= 200 && receipt.status < 300 && !receipt.issue;
 }

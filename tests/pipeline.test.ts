@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { critique, plan, screen } from '../src/agents.ts';
 import { createPipeline } from '../src/pipeline.ts';
+import { adapters, createLookup } from '../src/providers.ts';
 import type { Activity, Paper } from '../src/model.ts';
 
 const question = 'How does retrieval augmented generation affect factual accuracy?';
@@ -99,5 +100,88 @@ describe('PaperTrail orchestration', () => {
     const request: typeof fetch = async () => { requests++; return new Response(); };
     await assert.rejects(createPipeline(request)({ question, signal: controller.signal, emit: () => {} }), { name: 'AbortError' });
     assert.equal(requests, 0);
+  });
+
+  it('recovers Semantic Scholar via DOI after a rate limit, without inventing provider coverage', async () => {
+    const dispatched: URL[] = [];
+    const otherRegistrant = '10.3333/other';
+    const duplicateRegistrant = '10.1234/nearby';
+    const request: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      dispatched.push(url);
+      if (url.hostname === 'api.openalex.org') {
+        const item = (await openAlex().json()).results[0];
+        return Response.json({ results: [
+          item,
+          { ...item, doi: duplicateRegistrant, display_name: 'Retrieval augmented generation and factual accuracy methods' },
+          { doi: otherRegistrant, display_name: 'Retrieval augmented generation' },
+        ] });
+      }
+      if (url.hostname === 'api.datacite.org') return Response.json({ data: [] });
+      if (url.pathname.endsWith('/search')) return new Response('', { status: 429, headers: { 'Retry-After': '60' } });
+      return url.pathname.endsWith(doi)
+        ? Response.json((await semantic().json()).data[0]) : new Response('', { status: 404 });
+    };
+    const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
+    const arxiv = brief.providers.find((item) => item.provider === 'arXiv')!;
+    const provider = brief.providers.find((item) => item.provider === 'Semantic Scholar')!;
+    assert.equal(arxiv.status, 'empty');
+    assert.equal(provider.status, 'partial');
+    assert.deepEqual(provider.requests.map(({ status, count }) => [status, count]), [[429, 0], [200, 1], [404, 0], [404, 0]]);
+    assert.deepEqual(provider.requests.slice(1).map(({ route }) => route), [doi, otherRegistrant, duplicateRegistrant]
+      .map((id) => 'Semantic Scholar DOI ' + id));
+    assert.equal(dispatched.filter((url) => url.pathname.endsWith('/search')).length, 1);
+    assert.deepEqual(brief.citations[0].providers, ['OpenAlex', 'Semantic Scholar']);
+  });
+
+  it('distinguishes empty collections, malformed payloads and mixed-validity results', async () => {
+    let openCalls = 0;
+    const request: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'api.openalex.org') {
+        if (++openCalls === 1) return Response.json({ results: 'not a collection' });
+        return Response.json({ results: [(await openAlex().json()).results[0], { display_name: 'invalid link', id: 'javascript:alert(1)' }] });
+      }
+      return Response.json({ data: [] });
+    };
+    const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
+    const provider = brief.providers.find((item) => item.provider === 'OpenAlex')!;
+    assert.equal(provider.status, 'partial');
+    assert.equal(provider.retrieved, 1);
+    assert.equal(provider.requests[0].issue, 'Malformed provider payload');
+    assert.equal(provider.requests[1].discarded, 1);
+    assert.equal(brief.citations.length, 1);
+  });
+
+  it('returns explicit coverage and no findings when all indexes are empty', async () => {
+    const request: typeof fetch = async (input) => Response.json(
+      new URL(String(input)).hostname === 'api.openalex.org' ? { results: [] } : { data: [] },
+    );
+    const brief = await createPipeline(request)({ question, signal: signal(), emit: () => {} });
+    assert.deepEqual(brief.providers.map((item) => item.status), ['empty', 'empty', 'empty']);
+    assert.deepEqual(brief.citations, []);
+    assert.deepEqual(brief.findings, []);
+    assert.match(brief.disagreements[0], /coverage gap/);
+  });
+
+  it('reports a timed-out request without classifying a user abort as a failure', async () => {
+    const blocked: typeof fetch = async (_input, options) => new Promise((_resolve, reject) => {
+      const guard = setTimeout(() => reject(new Error('abort was not dispatched')), 250);
+      const requestSignal = options!.signal!;
+      requestSignal.addEventListener('abort', () => {
+        clearTimeout(guard);
+        reject(requestSignal.reason);
+      }, { once: true });
+    });
+    const lookup = createLookup(blocked);
+    const endpoint = { ...adapters[0].endpoint(question), retry: false, timeout: 1 };
+    const statuses: (number | string)[] = [];
+    assert.deepEqual(await lookup(endpoint, signal(), (receipt) => statuses.push(receipt.status)), []);
+    assert.deepEqual(statuses, ['timeout']);
+
+    const controller = new AbortController();
+    const submitted = createPipeline(blocked)({ question, signal: controller.signal, emit: () => {} });
+    controller.abort();
+    await assert.rejects(submitted, { name: 'AbortError' });
   });
 });

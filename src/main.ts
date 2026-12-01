@@ -1,6 +1,6 @@
 import './style.css';
 import type { Activity, Briefing, ModelSettings } from './model';
-import { parseAtom } from './providers';
+import { describeReceipt } from './providers';
 import type { WorkerInput, WorkerOutput } from './worker';
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -50,7 +50,10 @@ function download(brief: Briefing) {
   const lines = [
     '# PaperTrail evidence briefing', '', escapeMd(brief.question), '',
     `Mode: ${brief.mode} · Abstract-level evidence`, '',
-    '## Provider coverage', ...brief.providers.map((item) => `- ${item.provider}: ${item.status} (${item.retrieved} candidate records)`),
+    '## Provider coverage', ...brief.providers.flatMap((item) => [
+      `- ${item.provider}: ${item.status} (${item.retrieved} candidates, ${item.elapsedMs} ms wall time)`,
+      ...item.requests.map((request) => '  - ' + escapeMd(describeReceipt(request))),
+    ]),
     '', '## Key findings',
     ...brief.findings.flatMap((claim) => [
       `- **${claim.verdict}** — ${escapeMd(claim.text)} ${claim.citationIds.map((id) => `[${id}]`).join(' ')}. ${claim.note}`,
@@ -60,7 +63,8 @@ function download(brief: Briefing) {
     '', '## Disagreements', ...brief.disagreements.map((item) => '- ' + escapeMd(item)),
     '', '## Open questions', ...brief.openQuestions.map((item) => '- ' + escapeMd(item)),
     '', '## Citations',
-    ...brief.citations.map((item) => `- [${item.id}] ${escapeMd(item.title)} (${item.year ?? 'year unknown'}). ${escapeMd(item.authors.join(', '))} — <${item.url}>`),
+    ...brief.citations.map((item) => `- [${item.id}] ${escapeMd(item.title)} (${item.year ?? 'year unknown'}). ${escapeMd(item.authors.join(', '))} — <${item.url}> · Relevance ${item.relevance}/100 · ${item.providers.join(' + ')}` +
+      (item.abstract ? ` · Abstract: ${item.abstractProvider ?? item.providers[0]}` : ' · No abstract')),
   ];
   const url = URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/markdown;charset=utf-8' }));
   const link = element('a');
@@ -80,7 +84,9 @@ function render(brief: Briefing) {
   const coverage = element('ul', undefined, 'coverage');
   coverage.setAttribute('aria-label', 'Provider coverage');
   for (const provider of brief.providers) {
-    coverage.append(element('li', `${provider.provider}: ${provider.retrieved || provider.status}`, provider.status));
+    const item = element('li', `${provider.provider}: ${provider.retrieved} · ${provider.status}`, provider.status);
+    item.title = `${provider.elapsedMs} ms wall time. See Live trail for individual requests.`;
+    coverage.append(item);
   }
 
   const findings = element('section', undefined, 'report-group');
@@ -121,7 +127,10 @@ function render(brief: Briefing) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     const authors = citation.authors.slice(0, 4).join(', ') + (citation.authors.length > 4 ? ' et al.' : '');
-    card.append(link, element('p', [authors, citation.year, citation.providers.join(' + '), `Relevance ${citation.relevance}/100`].filter(Boolean).join(' · '), 'muted'));
+    card.append(link, element('p', [
+      authors, citation.year, citation.providers.join(' + '), `Relevance ${citation.relevance}/100`,
+      citation.abstract ? `Abstract: ${citation.abstractProvider ?? citation.providers[0]}` : 'No abstract',
+    ].filter(Boolean).join(' · '), 'muted'));
     const details = element('details');
     details.append(element('summary', 'Inspect abstract'), element('p', citation.abstract || 'Abstract not available.'));
     card.append(details);
@@ -183,20 +192,14 @@ form.onsubmit = (event) => {
 
   if (!worker) worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
   const active = worker;
-  active.onmessage = async ({ data }: MessageEvent<WorkerOutput>) => {
+  active.onmessage = ({ data }: MessageEvent<WorkerOutput>) => {
     if (active !== worker) return;
     if (data.kind === 'activity') {
       addActivity(data.event);
-    } else if (data.kind === 'parse-atom') {
-      try {
-        const papers = await parseAtom(data.xml);
-        if (active === worker) active.postMessage({ kind: 'atom', papers } satisfies WorkerInput);
-      } catch {
-        if (active === worker) active.postMessage({ kind: 'atom' } satisfies WorkerInput);
-      }
     } else if (data.kind === 'briefing') {
       render(data.briefing);
-      finish(data.briefing.citations.length ? 'Briefing ready.' : 'Completed with no citations.');
+      finish(!data.briefing.citations.length ? 'Completed with no citations.'
+        : !data.briefing.findings.length ? 'Citations found; no abstract findings.' : 'Briefing ready.');
     } else {
       finish(data.message);
       output.replaceChildren(element('p', 'No briefing was produced.', 'muted'));
@@ -208,6 +211,6 @@ form.onsubmit = (event) => {
     finish('Could not start the research worker.');
     output.replaceChildren(element('p', 'No briefing was produced.', 'muted'));
   };
-  const input: WorkerInput = { kind: 'run', question: question.value, model };
+  const input: WorkerInput = { question: question.value, model };
   active.postMessage(input);
 };
