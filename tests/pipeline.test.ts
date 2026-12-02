@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { critique, plan, screen } from '../src/agents.ts';
+import { critique, extract, plan, screen } from '../src/agents.ts';
 import { createPipeline } from '../src/pipeline.ts';
 import { adapters, createLookup } from '../src/providers.ts';
 import type { Activity, Paper } from '../src/model.ts';
@@ -66,6 +66,33 @@ describe('PaperTrail orchestration', () => {
       { text: finding.replace('improves', 'does not improve'), citationIds: [1] },
       { text: finding.replace('Our evaluation found', 'The study reported'), citationIds: [1] },
     ], citations).map(({ verdict }) => verdict), ['Quoted', 'Unsupported', 'Unsupported', 'Unsupported', 'Related']);
+
+    const crowded = screen([
+      paper,
+      { ...paper, providers: ['Crossref'], abstract: finding + ' Additional background describes the history of the field in detail.' },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        ...paper, doi: undefined, title: title + ' study ' + i,
+        abstract: finding.replace('12%', `${i + 1}%`),
+      })),
+      { ...paper, doi: undefined, title: 'Generation and accuracy', providers: ['arXiv'],
+        abstract: 'The evaluation found that retrieval improved factual accuracy on a separate test collection.' },
+      { ...paper, doi: undefined, title: 'Factual errors in historical archives', providers: ['Semantic Scholar'],
+        abstract: '' },
+      { ...paper, doi: undefined, title: 'Ocean circulation', providers: ['Semantic Scholar'],
+        abstract: 'The currents were studied at several depths over the winter.' },
+    ], question);
+    assert.equal(crowded.length, 8);
+    assert.deepEqual(crowded[0].providers, ['OpenAlex', 'Crossref']);
+    assert.equal(crowded[0].abstractProvider, 'OpenAlex');
+    assert.equal(crowded[0].abstract, finding);
+    assert.equal(crowded.at(-1)?.title, 'Factual errors in historical archives');
+    assert.deepEqual(crowded.map((item) => item.relevance), crowded.map((item) => item.relevance).sort((a, b) => b - a));
+    const balanced = critique(extract(crowded, question).findings, crowded);
+    assert.deepEqual(balanced.map((item) => item.verdict), Array(5).fill('Quoted'));
+    assert.ok(balanced.some((item) => {
+      const source = crowded[item.citationIds[0] - 1];
+      return (source.abstractProvider ?? source.providers[0]) === 'arXiv';
+    }));
   });
 
   it('audits model claims and falls back if the endpoint fails', async () => {

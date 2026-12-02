@@ -112,7 +112,7 @@ export function createPipeline(request: Request = fetch) {
     const semantic = workers.find((worker) => worker.provider === 'Semantic Scholar')!;
     let recovered = false;
     if (!semantic.papers.some((paper) => paper.abstract)) {
-      const seeds = screen(workers.filter((worker) => worker !== semantic).flatMap((worker) => worker.papers), question, 18);
+      const seeds = screen(workers.filter((worker) => worker !== semantic).flatMap((worker) => worker.papers), question, { limit: 18, balance: false });
       const dois = [...new Set(seeds.flatMap((paper) => paper.doi ? [paper.doi] : []))];
       const registrants = new Set<string>();
       const diverse = dois.filter((doi) => {

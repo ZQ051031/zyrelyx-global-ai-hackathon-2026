@@ -1,4 +1,4 @@
-import type { Citation, Claim, DraftClaim, Facet, Paper } from './model.ts';
+import type { Citation, Claim, DraftClaim, Facet, Paper, Provider } from './model.ts';
 import { overlap, plain, sentences, terms } from './text.ts';
 
 const lenses = [
@@ -22,8 +22,12 @@ function titleKey(title: string): string {
   return title.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 }
 
-function merge(a: Paper, b: Paper): Paper {
-  const primary = b.abstract.length > a.abstract.length ? b : a;
+function merge(a: Paper, b: Paper, query: Set<string>): Paper {
+  const first = usefulSentences(a, query)[0];
+  const second = usefulSentences(b, query)[0];
+  const evidenceDifference = (second?.hits ?? 0) - (first?.hits ?? 0);
+  const sameEvidence = first && second && canonical(first.text) === canonical(second.text);
+  const primary = (evidenceDifference || (sameEvidence ? 0 : b.abstract.length - a.abstract.length)) > 0 ? b : a;
   const secondary = primary === a ? b : a;
   return {
     ...primary,
@@ -35,7 +39,33 @@ function merge(a: Paper, b: Paper): Paper {
   };
 }
 
-export function screen(papers: Paper[], question: string, limit = 8): Citation[] {
+function reserve<T>(ranked: T[], limit: number, ...sources: ((item: T) => Provider[])[]): T[] {
+  const selected = new Set<T>();
+  const represented = new Set<Provider>();
+  for (const providers of sources) {
+    selected.forEach((item) => providers(item).forEach((provider) => represented.add(provider)));
+    for (const item of ranked) {
+      const available = providers(item);
+      if (selected.size < limit && available.some((provider) => !represented.has(provider))) {
+        selected.add(item);
+        available.forEach((provider) => represented.add(provider));
+      }
+    }
+  }
+  for (const item of ranked) {
+    if (selected.size === limit) break;
+    selected.add(item);
+  }
+  return ranked.filter((item) => selected.has(item));
+}
+
+function excerptProviders(paper: Paper, hits: number, query: Set<string>): Provider[] {
+  const provider = paper.abstractProvider ?? paper.providers[0];
+  return provider && hits >= Math.min(2, query.size) ? [provider] : [];
+}
+
+export function screen(papers: Paper[], question: string, { limit = 8, balance = true } = {}): Citation[] {
+  const query = terms(question);
   const groups: { titles: Set<string>; dois: Set<string>; paper: Paper }[] = [];
   for (const paper of papers) {
     const title = titleKey(paper.title);
@@ -44,13 +74,12 @@ export function screen(papers: Paper[], question: string, limit = 8): Citation[]
     for (const match of matches) {
       for (const key of match.titles) group.titles.add(key);
       for (const key of match.dois) group.dois.add(key);
-      group.paper = merge(match.paper, group.paper);
+      group.paper = merge(match.paper, group.paper, query);
       groups.splice(groups.indexOf(match), 1);
     }
     groups.push(group);
   }
-  const query = terms(question);
-  return groups.map(({ paper }) => {
+  const ranked = groups.map(({ paper }) => {
     const titleHits = overlap(query, terms(paper.title));
     const abstractHits = overlap(query, terms(paper.abstract));
     return {
@@ -58,23 +87,28 @@ export function screen(papers: Paper[], question: string, limit = 8): Citation[]
       relevance: Math.round(100 * (titleHits * 0.64 + abstractHits * 0.36) / Math.max(1, query.size)),
     };
   }).filter((paper) => paper.relevance > 0)
-    .sort((a, b) => b.relevance - a.relevance || b.abstract.length - a.abstract.length || a.title.localeCompare(b.title))
-    .slice(0, limit).map((paper, i) => ({ ...paper, id: i + 1 }));
+    .sort((a, b) => b.relevance - a.relevance || b.abstract.length - a.abstract.length || a.title.localeCompare(b.title));
+  const selected = balance ? reserve(ranked, limit, (paper) => {
+    const best = usefulSentences(paper, query)[0];
+    return best ? excerptProviders(paper, best.hits, query) : [];
+  }, (paper) => paper.providers) : ranked.slice(0, limit);
+  return selected.map((paper, i) => ({ ...paper, id: i + 1 }));
 }
 
-function usefulSentences(paper: Citation, question: string) {
-  const key = terms(question);
-  return sentences(paper.abstract).map((text, index) => ({
-    text,
-    score: overlap(terms(text), key) * 2 +
-      (/\b(results?|found|show|outperform|improv|evaluat|compar|observ|reduc)\w*\b/i.test(text) ? 2 : 0) + index / 100,
-  })).sort((a, b) => b.score - a.score);
+function usefulSentences(paper: Paper, query: Set<string>) {
+  return sentences(paper.abstract).map((text, index) => {
+    const hits = overlap(terms(text), query);
+    const score = hits * 2 +
+      (/\b(results?|found|show|outperform|improv|evaluat|compar|observ|reduc)\w*\b/i.test(text) ? 2 : 0) + index / 100;
+    return { text, hits, score };
+  }).sort((a, b) => b.score - a.score);
 }
 
 export function extract(citations: Citation[], question: string) {
+  const query = terms(question);
   const excerpts = citations.flatMap((citation) => {
-    const best = usefulSentences(citation, question)[0];
-    return best ? [{ text: best.text, citationIds: [citation.id] }] : [];
+    const best = usefulSentences(citation, query)[0];
+    return best ? [{ text: best.text, citationIds: [citation.id], providers: excerptProviders(citation, best.hits, query) }] : [];
   });
   const unique = excerpts.filter((claim, i) => excerpts.findIndex((item) => item.text === claim.text) === i);
   const possibleLimits = citations.flatMap((citation) => sentences(citation.abstract)
@@ -82,8 +116,8 @@ export function extract(citations: Citation[], question: string) {
     .slice(0, 1).map((text) => `[${citation.id}] “${text}”`)).slice(0, 2);
 
   return {
-    findings: unique.slice(0, 5),
-    disagreements: contrasts(citations, question),
+    findings: reserve(unique, 5, (item) => item.providers).map(({ text, citationIds }) => ({ text, citationIds })),
+    disagreements: contrasts(citations, query),
     openQuestions: possibleLimits.length ? possibleLimits : !excerpts.length ? [
       'Which narrower terms, synonyms, or publication identifiers can surface an abstract for this question?',
     ] : [
@@ -93,11 +127,11 @@ export function extract(citations: Citation[], question: string) {
   };
 }
 
-function contrasts(citations: Citation[], question: string): string[] {
+function contrasts(citations: Citation[], query: Set<string>): string[] {
   if (!citations.some((citation) => citation.abstract)) return ['No abstracts were available to compare. This is a coverage gap, not evidence of agreement.'];
   const positive = /\b(improv\w*|outperform\w*|benefit\w*|gain\w*)\b/i;
   const negative = /\b(no (significant )?(benefit|gain|effect|improvement)|not (significantly )?(improv\w*|outperform\w*)|worse)\b/i;
-  const candidates = citations.flatMap((citation) => usefulSentences(citation, question)
+  const candidates = citations.flatMap((citation) => usefulSentences(citation, query)
     .slice(0, 5).map(({ text }) => ({ id: citation.id, text })));
   for (const a of candidates) {
     if (!negative.test(a.text)) continue;
